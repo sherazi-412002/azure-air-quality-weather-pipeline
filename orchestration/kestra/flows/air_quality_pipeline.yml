@@ -1,0 +1,204 @@
+id: air_quality_pipeline
+namespace: airq
+
+description: |
+  Unified orchestration for the Air Quality and Weather Data Pipeline.
+  Triggers batch ingestion, then Bronze -> Silver -> Gold as three separate
+  Databricks jobs (databricks/jobs/job_config_{bronze,silver,gold}.json),
+  each triggered and polled to completion before the next starts, then dbt.
+  Kestra never runs the Spark transforms itself -- the notebooks execute on
+  Databricks-managed compute in Azure, not in Docker; Kestra just triggers
+  each job over its REST API and waits for a real terminal result before
+  moving on, so a Databricks-side failure actually fails the Kestra task
+  too (previously this fired-and-forgot, so Kestra showed the run as
+  passed even when the underlying job had failed).
+
+tasks:
+  - id: openaq_batch_load
+    type: io.kestra.plugin.docker.Run
+    # Must match what `docker compose build` actually names it locally --
+    # Compose names images "<project>-<service>", not the placeholder
+    # "airq/..." originally written here. Kestra pulls from Docker Hub if a
+    # tag doesn't already exist on the host, which "airq/openaq-batch"
+    # never did.
+    containerImage: project-01-b-openaq-batch:latest
+    env:
+      OPENAQ_BASE_URL: "{{ envs.openaq_base_url }}"
+      OPENAQ_API_KEY: "{{ envs.openaq_api_key }}"
+      OPENAQ_COUNTRIES: "{{ envs.openaq_countries }}"
+      OPENAQ_MAX_ROWS_PER_SENSOR: "{{ envs.openaq_max_rows_per_sensor }}"
+      OPENAQ_MAX_LOCATIONS_PER_COUNTRY: "{{ envs.openaq_max_locations_per_country }}"
+      # dlt reads destination config from these env vars directly (no
+      # .dlt/secrets.toml needed) -- docker-compose mounts that file as a
+      # volume for local runs, but Kestra launches this container itself
+      # with no such mount, and volume-mounting a host path through Kestra
+      # is more fragile than just passing the same credentials as env vars.
+      DESTINATION__FILESYSTEM__BUCKET_URL: "az://raw"
+      DESTINATION__FILESYSTEM__CREDENTIALS__AZURE_STORAGE_ACCOUNT_NAME: "{{ envs.azure_storage_account_name }}"
+      DESTINATION__FILESYSTEM__CREDENTIALS__AZURE_STORAGE_ACCOUNT_KEY: "{{ envs.azure_storage_account_key }}"
+      # ingestion/dlt/.dlt/config.toml (disable_compression = true) only
+      # exists on the local host filesystem, mounted as a volume for local
+      # `docker compose run` -- Kestra launches this container directly with
+      # no such mount, so dlt silently reverted to its default gzip output
+      # here. 01_bronze_ingest.py's spark.read.json() can't auto-decompress
+      # that (no .gz extension), producing an unparseable file that gets
+      # flagged _corrupt_record and breaks Bronze's schema on append.
+      DATA_WRITER__DISABLE_COMPRESSION: "true"
+    # io.kestra.plugin.docker.Run mounts its own per-execution working
+    # directory into the container, overriding the image's WORKDIR /app --
+    # the image's baked-in CMD ["python", "openaq_pipeline.py"] then
+    # resolves against Kestra's temp dir, not /app, and fails with
+    # "No such file or directory". Absolute path sidesteps that entirely.
+    commands:
+      - python
+      - /app/openaq_pipeline.py
+
+  - id: databricks_bronze
+    type: io.kestra.plugin.scripts.python.Script
+    # Triggers this job over the REST API and polls until it reaches a
+    # terminal state, raising (and so failing this Kestra task) if the
+    # result isn't SUCCESS. Plain stdlib only (urllib/json/time) -- no
+    # dependencies to install, no custom image needed.
+    script: |
+      import json
+      import time
+      import urllib.request
+
+      HOST = "{{ envs.databricks_host }}"
+      TOKEN = "{{ envs.databricks_token }}"
+      JOB_ID = {{ envs.databricks_job_id_bronze }}
+
+      def call(method, path, body=None):
+          req = urllib.request.Request(
+              f"{HOST}{path}",
+              data=json.dumps(body).encode() if body else None,
+              headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+              method=method,
+          )
+          with urllib.request.urlopen(req) as resp:
+              return json.loads(resp.read())
+
+      run = call("POST", "/api/2.1/jobs/run-now", {"job_id": JOB_ID})
+      run_id = run["run_id"]
+      print(f"triggered run_id={run_id}")
+
+      while True:
+          status = call("GET", f"/api/2.1/jobs/runs/get?run_id={run_id}")
+          state = status["state"]
+          life_cycle = state.get("life_cycle_state")
+          print(f"life_cycle_state={life_cycle}")
+          if life_cycle in ("TERMINATED", "INTERNAL_ERROR", "SKIPPED"):
+              result = state.get("result_state")
+              print(f"result_state={result}")
+              if result != "SUCCESS":
+                  raise SystemExit(f"Databricks run {run_id} did not succeed: {state}")
+              break
+          time.sleep(15)
+
+      print("bronze job succeeded")
+
+  - id: databricks_silver
+    type: io.kestra.plugin.scripts.python.Script
+    script: |
+      import json
+      import time
+      import urllib.request
+
+      HOST = "{{ envs.databricks_host }}"
+      TOKEN = "{{ envs.databricks_token }}"
+      JOB_ID = {{ envs.databricks_job_id_silver }}
+
+      def call(method, path, body=None):
+          req = urllib.request.Request(
+              f"{HOST}{path}",
+              data=json.dumps(body).encode() if body else None,
+              headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+              method=method,
+          )
+          with urllib.request.urlopen(req) as resp:
+              return json.loads(resp.read())
+
+      run = call("POST", "/api/2.1/jobs/run-now", {"job_id": JOB_ID})
+      run_id = run["run_id"]
+      print(f"triggered run_id={run_id}")
+
+      while True:
+          status = call("GET", f"/api/2.1/jobs/runs/get?run_id={run_id}")
+          state = status["state"]
+          life_cycle = state.get("life_cycle_state")
+          print(f"life_cycle_state={life_cycle}")
+          if life_cycle in ("TERMINATED", "INTERNAL_ERROR", "SKIPPED"):
+              result = state.get("result_state")
+              print(f"result_state={result}")
+              if result != "SUCCESS":
+                  raise SystemExit(f"Databricks run {run_id} did not succeed: {state}")
+              break
+          time.sleep(15)
+
+      print("silver job succeeded")
+
+  - id: databricks_gold
+    type: io.kestra.plugin.scripts.python.Script
+    script: |
+      import json
+      import time
+      import urllib.request
+
+      HOST = "{{ envs.databricks_host }}"
+      TOKEN = "{{ envs.databricks_token }}"
+      JOB_ID = {{ envs.databricks_job_id_gold }}
+
+      def call(method, path, body=None):
+          req = urllib.request.Request(
+              f"{HOST}{path}",
+              data=json.dumps(body).encode() if body else None,
+              headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+              method=method,
+          )
+          with urllib.request.urlopen(req) as resp:
+              return json.loads(resp.read())
+
+      run = call("POST", "/api/2.1/jobs/run-now", {"job_id": JOB_ID})
+      run_id = run["run_id"]
+      print(f"triggered run_id={run_id}")
+
+      while True:
+          status = call("GET", f"/api/2.1/jobs/runs/get?run_id={run_id}")
+          state = status["state"]
+          life_cycle = state.get("life_cycle_state")
+          print(f"life_cycle_state={life_cycle}")
+          if life_cycle in ("TERMINATED", "INTERNAL_ERROR", "SKIPPED"):
+              result = state.get("result_state")
+              print(f"result_state={result}")
+              if result != "SUCCESS":
+                  raise SystemExit(f"Databricks run {run_id} did not succeed: {state}")
+              break
+          time.sleep(15)
+
+      print("gold job succeeded")
+
+  - id: dbt_run
+    type: io.kestra.plugin.docker.Run
+    containerImage: project-01-b-dbt:latest # see openaq_batch_load note on image naming
+    env:
+      DATABRICKS_HOST: "{{ envs.databricks_host }}"
+      DATABRICKS_TOKEN: "{{ envs.databricks_token }}"
+      DATABRICKS_HTTP_PATH: "{{ envs.databricks_http_path }}"
+      DBT_PROFILES_DIR: /usr/app
+    # docker/dbt/Dockerfile sets ENTRYPOINT ["dbt"], so these are args
+    # appended to it, not a full replacement command. --project-dir is
+    # explicit (not just --profiles-dir) for the same reason as
+    # openaq_batch_load above: Kestra overrides the container's working
+    # directory, so dbt won't find dbt_project.yml via cwd alone -- it was
+    # copied to /usr/app in the image, not wherever Kestra's temp dir is.
+    commands:
+      - run
+      - --project-dir
+      - /usr/app
+      - --profiles-dir
+      - /usr/app
+
+triggers:
+  - id: schedule
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 */1 * * *" # hourly

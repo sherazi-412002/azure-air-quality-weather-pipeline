@@ -1,0 +1,7 @@
+# Non-secret dlt config, safe to commit.
+# Bronze reads these files with spark.read.json(), which only auto-detects
+# gzip by file extension (.gz) -- dlt's default output has no such
+# extension, so a compressed file silently fails to parse (every row
+# collapses to _corrupt_record). Writing plain JSON lines avoids that.
+[data_writer]
+disable_compression = true

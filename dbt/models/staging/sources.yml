@@ -1,0 +1,7 @@
+version: 2
+
+sources:
+  - name: gold
+    schema: gold
+    tables:
+      - name: air_quality_weather

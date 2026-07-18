@@ -1,0 +1,18 @@
+# Copy to terraform.tfvars (git-ignored) and fill in real values.
+# Get tenant_id and object_id with:
+#   az account show --query tenantId -o tsv
+#   az ad signed-in-user show --query id -o tsv
+
+project              = "airq"
+environment           = "dev"
+location              = "centralindia"
+resource_group_name   = "rg-airq-dev"
+storage_account_name  = "sgairqdatalake"      # must be globally unique
+key_vault_name        = "kv-airq-dev"          # must be globally unique
+databricks_sku        = "standard"
+
+tenant_id             = "00000000-0000-0000-0000-000000000000"
+object_id             = "00000000-0000-0000-0000-000000000000"
+
+# openweather_api_key = "..."   # prefer: TF_VAR_openweather_api_key env var instead
+# openaq_api_key      = "..."   # prefer: TF_VAR_openaq_api_key env var instead

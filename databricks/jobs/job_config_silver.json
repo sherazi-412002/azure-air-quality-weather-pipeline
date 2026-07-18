@@ -1,0 +1,11 @@
+{
+  "name": "airq-silver",
+  "max_concurrent_runs": 1,
+  "tasks": [
+    {
+      "task_key": "silver",
+      "notebook_task": { "notebook_path": "/Workspace/Users/<you>/airq/02_silver_transform.py", "source": "WORKSPACE" },
+      "existing_cluster_id": "{{cluster_id}}"
+    }
+  ]
+}

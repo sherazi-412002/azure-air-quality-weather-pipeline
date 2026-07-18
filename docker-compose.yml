@@ -1,0 +1,181 @@
+version: "3.8"
+
+# Local containerized stack: everything OUTSIDE the Azure boundary in the
+# architecture diagram (Kafka ingestion, dlt batch loads, Kestra
+# orchestration, dbt runs, Streamlit dashboard). Azure Data Lake Gen2 and
+# Azure Databricks are provisioned separately (see infra/terraform or
+# docs/azure_portal_setup.md) and reached over the network via credentials
+# in .env.
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+    networks: [airq-net]
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    restart: unless-stopped
+    depends_on: [zookeeper]
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+    networks: [airq-net]
+
+  # Browser UI for topics/messages/consumer groups: http://localhost:8081
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8081:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    networks: [airq-net]
+
+  weather-producer:
+    build:
+      context: .
+      dockerfile: docker/kafka/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    env_file: .env
+    networks: [airq-net]
+
+  weather-consumer:
+    build:
+      context: .
+      dockerfile: docker/kafka-consumer/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    env_file: .env
+    networks: [airq-net]
+
+  openaq-batch:
+    build:
+      context: .
+      dockerfile: docker/dlt/Dockerfile
+    env_file: .env
+    volumes:
+      - ./ingestion/dlt/.dlt:/app/.dlt # secrets.toml, git-ignored
+    networks: [airq-net]
+    profiles: ["batch"] # run on demand: docker compose run openaq-batch
+
+  kestra:
+    build:
+      context: .
+      dockerfile: docker/kestra/Dockerfile
+    restart: unless-stopped
+    # /var/run/docker.sock is owned root:root (0660) on the host; the image
+    # runs as uid 1000 (kestra), which can't read/write it by default --
+    # joining gid 0 grants access via the socket's group instead of running
+    # the whole container as root.
+    group_add:
+      - "0"
+    command: server standalone
+    depends_on: [kafka, postgres]
+    ports:
+      - "8080:8080"
+    env_file: .env # not what feeds {{ envs.* }} -- see ENV_-prefixed vars below
+    environment:
+      # Kestra only exposes vars to {{ envs.* }} in flows if they're prefixed
+      # with ENV_ (kestra.variables.env-vars-prefix, default "ENV_") -- plain
+      # env_file vars like OPENAQ_BASE_URL are invisible to flow templates
+      # without this. ${VAR} here reads from the same root .env Compose
+      # already auto-loads for variable substitution.
+      ENV_OPENAQ_BASE_URL: ${OPENAQ_BASE_URL}
+      ENV_OPENAQ_API_KEY: ${OPENAQ_API_KEY}
+      ENV_OPENAQ_COUNTRIES: ${OPENAQ_COUNTRIES}
+      ENV_OPENAQ_MAX_ROWS_PER_SENSOR: ${OPENAQ_MAX_ROWS_PER_SENSOR}
+      ENV_OPENAQ_MAX_LOCATIONS_PER_COUNTRY: ${OPENAQ_MAX_LOCATIONS_PER_COUNTRY}
+      ENV_DATABRICKS_HOST: ${DATABRICKS_HOST}
+      ENV_DATABRICKS_TOKEN: ${DATABRICKS_TOKEN}
+      ENV_DATABRICKS_JOB_ID_BRONZE: ${DATABRICKS_JOB_ID_BRONZE}
+      ENV_DATABRICKS_JOB_ID_SILVER: ${DATABRICKS_JOB_ID_SILVER}
+      ENV_DATABRICKS_JOB_ID_GOLD: ${DATABRICKS_JOB_ID_GOLD}
+      ENV_DATABRICKS_HTTP_PATH: ${DATABRICKS_HTTP_PATH}
+      ENV_AZURE_STORAGE_ACCOUNT_NAME: ${AZURE_STORAGE_ACCOUNT_NAME}
+      ENV_AZURE_STORAGE_ACCOUNT_KEY: ${AZURE_STORAGE_ACCOUNT_KEY}
+      KESTRA_CONFIGURATION: |
+        datasources:
+          postgres:
+            url: jdbc:postgresql://postgres:5432/kestra
+            driverClassName: org.postgresql.Driver
+            username: kestra
+            password: kestra
+        kestra:
+          server:
+            basic-auth:
+              enabled: false
+          repository:
+            type: postgres
+          storage:
+            type: local
+            local:
+              base-path: /app/storage
+          queue:
+            type: postgres
+    volumes:
+      - ./orchestration/kestra/flows:/app/flows
+      - kestra-storage:/app/storage
+      # Docker-outside-of-Docker: io.kestra.plugin.docker.Run tasks need a
+      # real Docker daemon to launch sibling containers on. Without this
+      # mount, Kestra tries a nested dind socket that doesn't exist here and
+      # fails with "Docker socket is not accessible".
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [airq-net]
+
+  postgres:
+    image: postgres:15
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kestra
+      POSTGRES_USER: kestra
+      POSTGRES_PASSWORD: kestra
+    networks: [airq-net]
+
+  dbt:
+    build:
+      context: .
+      dockerfile: docker/dbt/Dockerfile
+    env_file: .env
+    volumes:
+      - ./dbt:/usr/app
+    networks: [airq-net]
+    profiles: ["transform"] # run on demand: docker compose run dbt run
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: docker/dashboard/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8501:8501"
+    networks: [airq-net]
+
+networks:
+  airq-net:
+
+volumes:
+  kestra-storage:

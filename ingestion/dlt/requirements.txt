@@ -1,0 +1,2 @@
+dlt[filesystem,az]==1.4.1
+requests==2.32.3

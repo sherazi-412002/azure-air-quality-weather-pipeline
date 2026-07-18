@@ -1,0 +1,21 @@
+# Copy to profiles.yml (git-ignored) or set DBT_PROFILES_DIR to a folder
+# containing it. Values come from .env / Key Vault.
+#
+# catalog: NOT "hive_metastore" -- newer Databricks accounts/workspaces have
+# legacy Hive Metastore access disabled account-wide (Unity Catalog is
+# mandatory), even if you never explicitly set up Unity Catalog yourself.
+# Bronze/Silver/Gold land in an auto-provisioned "workspace catalog" instead,
+# typically named after the workspace with hyphens as underscores (workspace
+# `dbw-airq-dev` -> catalog `dbw_airq_dev`). Find yours by running
+# `SELECT current_catalog()` in the Databricks SQL Editor.
+air_quality_weather:
+  target: dev
+  outputs:
+    dev:
+      type: databricks
+      catalog: dbw_airq_dev
+      schema: gold
+      host: "{{ env_var('DATABRICKS_HOST') }}"
+      http_path: "/sql/1.0/warehouses/xxxxxxxxxxxxxxxx"
+      token: "{{ env_var('DATABRICKS_TOKEN') }}"
+      threads: 4

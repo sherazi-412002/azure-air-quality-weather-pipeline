@@ -1,0 +1,14 @@
+name: "air_quality_weather"
+version: "1.0.0"
+config-version: 2
+
+profile: "air_quality_weather"
+
+model-paths: ["models"]
+
+models:
+  air_quality_weather:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table
